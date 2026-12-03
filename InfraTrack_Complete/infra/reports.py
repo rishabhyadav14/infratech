@@ -13,11 +13,11 @@ def make_pdf(project,progress,updates):
     story=[Paragraph("Infrastructure Project Progress Report",styles["Title"]),Spacer(1,5*mm),
            Paragraph(f"<b>Project:</b> {project['name']} &nbsp;&nbsp; <b>Code:</b> {project['project_code']} &nbsp;&nbsp; <b>Location:</b> {project['location']}",styles["Normal"]),
            Paragraph(f"Generated: {datetime.now().strftime('%d %b %Y %H:%M')}",styles["Normal"]),Spacer(1,6*mm)]
-    headers=["Activity","Start","Finish","Plan Qty","Actual Qty","Plan %","Actual %","Variance","Status"]
+    headers=["Activity","Start","Finish","Plan Qty","Actual Qty","Plan %","Actual %","Variance"]
     data=[headers]
     for _,r in progress.iterrows():
         data.append([str(r.task_name)[:28],str(r.start_date),str(r.end_date),f"{r.planned_quantity:g} {r.unit}",
-                     f"{r.actual_qty:g}",f"{r.planned_pct:.1f}",f"{r.actual_pct:.1f}",f"{r.variance:+.1f}",str(r.status)])
+                     f"{r.actual_qty:g}",f"{r.planned_pct:.1f}",f"{r.actual_pct:.1f}",f"{r.variance:+.1f}"])
     table=Table(data,repeatRows=1)
     table.setStyle(TableStyle([
         ("BACKGROUND",(0,0),(-1,0),colors.HexColor("#243b53")),("TEXTCOLOR",(0,0),(-1,0),colors.white),
@@ -27,6 +27,6 @@ def make_pdf(project,progress,updates):
     ]))
     story += [Paragraph("Activity performance",styles["Heading2"]),table,Spacer(1,5*mm),
               Paragraph(f"Captured site updates: {len(updates)}",styles["Normal"]),
-              Paragraph("Calculation note: actual progress is cumulative reported quantity divided by planned quantity. Planned progress is linear time-phased progress between baseline dates. Variance is actual minus planned, in percentage points.",styles["Italic"])]
+              Paragraph("Calculation note: actual progress is cumulative reported quantity divided by planned quantity. Planned progress is linear time-phased progress between baseline dates. Variance is actual minus planned, in percentage points. Qualitative risk analysis is generated separately by the AI Project Analyst.",styles["Italic"])]
     doc.build(story)
     return buff.getvalue()

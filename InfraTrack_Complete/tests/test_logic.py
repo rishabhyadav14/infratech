@@ -10,3 +10,4 @@ def test_progress_calculation():
     assert result.actual_pct == 40
     assert result.planned_pct == 50
     assert result.variance == -10
+    assert "status" not in result.index

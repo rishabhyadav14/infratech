@@ -20,6 +20,15 @@ def init_db():
         CREATE TABLE IF NOT EXISTS updates(id INTEGER PRIMARY KEY,task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,update_date TEXT,quantity_completed REAL,notes TEXT,reported_by TEXT);
         CREATE TABLE IF NOT EXISTS dependencies(id INTEGER PRIMARY KEY,predecessor_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,successor_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,UNIQUE(predecessor_id,successor_id));
         CREATE TABLE IF NOT EXISTS evidence(id INTEGER PRIMARY KEY,task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,file_name TEXT,stored_name TEXT,description TEXT,uploaded_by TEXT,uploaded_at TEXT);
+        CREATE TABLE IF NOT EXISTS evidence_chunks(
+            id INTEGER PRIMARY KEY,
+            evidence_id INTEGER NOT NULL REFERENCES evidence(id) ON DELETE CASCADE,
+            chunk_index INTEGER NOT NULL,
+            chunk_text TEXT NOT NULL,
+            embedding_json TEXT NOT NULL,
+            embedding_model TEXT NOT NULL,
+            UNIQUE(evidence_id,chunk_index)
+        );
         """)
         c.commit()
 

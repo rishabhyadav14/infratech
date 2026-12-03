@@ -1,14 +1,16 @@
 import streamlit as st
 from infra.db import init_db, seed_demo, query_df, execute
-from infra.logic import build_progress, risk_label, forecast_delay
+from infra.logic import build_progress
 from infra.reports import make_pdf
 from infra.auth import login_panel
+from infra.agent import AgentError, AgentToolError, apply_site_update, run_react_agent
+from infra.ollama_client import OllamaError, ollama_settings
+from infra.rag import RagError, index_evidence_file
 from datetime import date, datetime, timedelta
 import pandas as pd
 import plotly.express as px
-import plotly.graph_objects as go
 from pathlib import Path
-import io, uuid, shutil
+import uuid
 
 st.set_page_config(page_title="InfraTrack Pro", page_icon="🏗️", layout="wide")
 ROOT = Path(__file__).parent
@@ -40,10 +42,10 @@ with st.sidebar:
     st.title("🏗️ InfraTrack Pro")
     st.caption(f"Signed in as **{user['name']}** · {user['role']}")
     pages = ["Executive Dashboard","Project & Schedule","Daily Site Capture","Evidence & Documents",
-             "Dependencies & Gantt","Risk & Delay Intelligence","Reports & Exports","Administration"]
+             "Dependencies & Gantt","AI Project Analyst","Reports & Exports","Administration"]
     page = st.radio("Workspace", pages)
     st.divider()
-    if st.button("Sign out", use_container_width=True):
+    if st.button("Sign out", width="stretch"):
         st.session_state.user = None
         st.rerun()
     st.caption("Academic demonstration system · Local SQLite")
@@ -69,9 +71,6 @@ def can_edit():
 def refresh():
     st.rerun()
 
-def status_color(s):
-    return {"Completed":"🟢","On Track":"🟢","At Risk":"🟠","Delayed":"🔴","Overdue":"🔴"}.get(s,"⚪")
-
 st.title(page)
 st.caption(f"{project['name']} · {project['location']} · Status: {project['status']}")
 
@@ -81,12 +80,11 @@ if page == "Executive Dashboard":
     else:
         weighted_actual = (progress.actual_pct * progress.weight).sum()/max(progress.weight.sum(),0.001)
         weighted_plan = (progress.planned_pct * progress.weight).sum()/max(progress.weight.sum(),0.001)
-        cols=st.columns(5)
+        cols=st.columns(4)
         cols[0].metric("Activities",len(progress))
         cols[1].metric("Actual progress",f"{weighted_actual:.1f}%",f"{weighted_actual-weighted_plan:+.1f} pp vs plan")
-        cols[2].metric("Completed",int((progress.status=="Completed").sum()))
-        cols[3].metric("At risk / delayed",int(progress.status.isin(["At Risk","Delayed","Overdue"]).sum()))
-        cols[4].metric("Open site updates",len(updates))
+        cols[2].metric("Below planned progress",int((progress.variance<0).sum()))
+        cols[3].metric("Site updates",len(updates))
         a,b=st.columns([1.5,1])
         with a:
             st.subheader("Planned vs actual progress")
@@ -95,20 +93,27 @@ if page == "Executive Dashboard":
             fig=px.bar(melt,x="task_name",y="percent",color="series",barmode="group",range_y=[0,100],
                        labels={"task_name":"Activity","percent":"Completion (%)","series":""})
             fig.update_layout(height=370)
-            st.plotly_chart(fig,use_container_width=True)
+            st.plotly_chart(fig,width="stretch",alt="Planned and actual completion percentages by activity")
         with b:
-            st.subheader("Activity health")
-            counts=progress.status.value_counts().rename_axis("status").reset_index(name="count")
-            fig=px.pie(counts,names="status",values="count",hole=.5)
-            fig.update_layout(height=370)
-            st.plotly_chart(fig,use_container_width=True)
-        st.subheader("Priority attention")
-        alerts=progress[progress.status.isin(["At Risk","Delayed","Overdue"])]
-        if alerts.empty: st.success("No activities currently require attention.")
+            st.subheader("Schedule variance")
+            variance=progress.sort_values("variance")
+            fig=px.bar(variance,x="variance",y="task_name",orientation="h",
+                       labels={"task_name":"Activity","variance":"Variance (percentage points)"},
+                       color="variance",color_continuous_scale="RdYlGn")
+            fig.update_layout(height=max(370,35*len(variance)))
+            st.plotly_chart(fig,width="stretch",alt="Schedule variance in percentage points by activity")
+        st.subheader("Activities below planned progress")
+        below_plan=progress[progress.variance<0].sort_values("variance")
+        if below_plan.empty: st.info("No activities are currently below their planned progress.")
         else:
-            st.dataframe(alerts[["task_name","location","end_date","planned_pct","actual_pct","variance","status"]],use_container_width=True,hide_index=True)
+            st.dataframe(
+                below_plan[["task_name","location","end_date","planned_pct","actual_pct","variance"]],
+                width="stretch",
+                hide_index=True,
+                alt="Activities with actual progress below planned progress",
+            )
         st.subheader("Latest site updates")
-        st.dataframe(updates.head(8),use_container_width=True,hide_index=True)
+        st.dataframe(updates.head(8),width="stretch",hide_index=True,alt="Latest site updates")
 
 elif page == "Project & Schedule":
     st.subheader("Project profile")
@@ -136,9 +141,13 @@ elif page == "Project & Schedule":
                         VALUES(?,?,?,?,?,?,?,?,?,?)""",(project_id,name,package,loc,start.isoformat(),end.isoformat(),qty,unit,weight,owner))
                         st.success("Activity added."); refresh()
     if not progress.empty:
-        st.subheader("Schedule baseline and live status")
-        st.dataframe(progress[["id","task_name","work_package","location","start_date","end_date","planned_quantity","unit","actual_qty","planned_pct","actual_pct","variance","status"]],
-                     use_container_width=True,hide_index=True)
+        st.subheader("Schedule baseline and numeric progress")
+        st.dataframe(
+            progress[["id","task_name","work_package","location","start_date","end_date","planned_quantity","unit","actual_qty","planned_pct","actual_pct","variance"]],
+            width="stretch",
+            hide_index=True,
+            alt="Schedule baseline and numeric progress by activity",
+        )
     if can_edit() and not tasks.empty:
         with st.expander("Edit or remove an activity"):
             chosen=st.selectbox("Activity",tasks.id.tolist(),format_func=lambda x: f"#{x} — {tasks[tasks.id==x].iloc[0].task_name}")
@@ -184,7 +193,7 @@ elif page == "Daily Site Capture":
                     st.success("Site update saved and linked to the selected schedule activity."); refresh()
     st.subheader("Field update history")
     if updates.empty: st.info("No field updates yet.")
-    else: st.dataframe(updates,use_container_width=True,hide_index=True)
+    else: st.dataframe(updates,width="stretch",hide_index=True,alt="Daily site update history")
 
 elif page == "Evidence & Documents":
     st.write("Attach site photographs, scanned documents, delivery notes or inspection evidence to a scheduled activity.")
@@ -204,7 +213,10 @@ elif page == "Evidence & Documents":
                     execute("INSERT INTO evidence(task_id,file_name,stored_name,description,uploaded_by,uploaded_at) VALUES(?,?,?,?,?,?)",
                             (labels[label],uploaded.name,safe,description,user["name"],datetime.now().isoformat(timespec="seconds")))
                     st.success("Evidence stored and linked."); refresh()
-    ev=query_df("""SELECT e.*,t.task_name FROM evidence e JOIN tasks t ON t.id=e.task_id WHERE t.project_id=? ORDER BY e.id DESC""",(project_id,))
+    ev=query_df("""SELECT e.*,t.task_name,COUNT(ec.id) AS indexed_chunks
+                   FROM evidence e JOIN tasks t ON t.id=e.task_id
+                   LEFT JOIN evidence_chunks ec ON ec.evidence_id=e.id
+                   WHERE t.project_id=? GROUP BY e.id ORDER BY e.id DESC""",(project_id,))
     st.subheader("Evidence register")
     if ev.empty: st.info("No evidence uploaded.")
     else:
@@ -213,7 +225,20 @@ elif page == "Evidence & Documents":
             c1.write(f"**{r.file_name}**")
             c2.caption(f"{r.task_name} · {r.uploaded_by} · {r.uploaded_at}")
             path=UPLOAD_DIR/r.stored_name
-            if path.exists(): c3.download_button("Download",path.read_bytes(),file_name=r.file_name,key=f"ev{r.id}")
+            if path.exists():
+                c3.download_button("Download",path.read_bytes(),file_name=r.file_name,key=f"ev{r.id}")
+                if Path(r.file_name).suffix.lower() in {".pdf",".txt"}:
+                    c3.caption(f"AI chunks: {int(r.indexed_chunks)}")
+                    label="Re-index for AI" if int(r.indexed_chunks) else "Index for AI"
+                    if c3.button(label,key=f"index_ev_{r.id}"):
+                        try:
+                            with st.spinner("Extracting text and creating local embeddings..."):
+                                chunk_count=index_evidence_file(int(r.id),project_id,UPLOAD_DIR)
+                        except (RagError,OllamaError) as ex:
+                            st.error(f"Evidence could not be indexed: {ex}")
+                        else:
+                            st.success(f"Indexed {chunk_count} text chunks for this project.")
+                            refresh()
 
 elif page == "Dependencies & Gantt":
     st.write("Define predecessor relationships and view the schedule timeline. A predecessor must finish before its successor starts.")
@@ -237,7 +262,7 @@ elif page == "Dependencies & Gantt":
                      WHERE p.project_id=?""",(project_id,))
     st.subheader("Dependency register")
     if deps.empty: st.caption("No dependencies defined.")
-    else: st.dataframe(deps.drop(columns="id"),use_container_width=True,hide_index=True)
+    else: st.dataframe(deps.drop(columns="id"),width="stretch",hide_index=True,alt="Activity dependency register")
     st.subheader("Schedule Gantt chart")
     if not tasks.empty:
         gantt=tasks.copy()
@@ -247,26 +272,111 @@ elif page == "Dependencies & Gantt":
                         hover_data=["assigned_to","location","planned_quantity","unit"])
         fig.update_yaxes(autorange="reversed")
         fig.update_layout(height=max(350,45*len(gantt)))
-        st.plotly_chart(fig,use_container_width=True)
+        st.plotly_chart(fig,width="stretch",alt="Project activity schedule Gantt chart")
 
-elif page == "Risk & Delay Intelligence":
-    st.write("Transparent baseline-based warning rules and a simple trend projection. This is decision support, not a trained AI model.")
-    if progress.empty: st.info("No activity data.")
-    else:
-        for _,r in progress.iterrows():
-            forecast=forecast_delay(r,updates)
+elif page == "AI Project Analyst":
+    st.write("Ask for project analysis grounded in live schedule data and retrieved PDF/text evidence.")
+    settings=ollama_settings()
+    st.caption(f"Local Ollama model: `{settings['chat_model']}` · Embedding model: `{settings['embedding_model']}`")
+    st.info("Start Ollama and pull both models before using the agent. See the README for setup commands.")
+    st.caption("Evidence retrieval uses files indexed from Evidence & Documents. The agent can propose site updates, but a user must review and confirm each write.")
+
+    history_key=f"ai_messages_{project_id}"
+    proposals_key=f"ai_proposals_{project_id}"
+    st.session_state.setdefault(history_key,[])
+    st.session_state.setdefault(proposals_key,[])
+    if "ai_action_notice" in st.session_state:
+        st.success(st.session_state.pop("ai_action_notice"))
+    if st.button("Clear conversation",key=f"clear_ai_{project_id}"):
+        st.session_state[history_key]=[]
+        st.rerun()
+
+    for message in st.session_state[history_key]:
+        with st.chat_message(message["role"]):
+            if message.get("is_error"):
+                st.error(message["content"])
+            else:
+                st.markdown(message["content"])
+                if message.get("tools_used"):
+                    st.caption("Tools used: "+", ".join(message["tools_used"]))
+
+    prompt=st.chat_input(
+        "Ask about schedule risk, delays, evidence, or next actions",
+        key=f"ai_prompt_{project_id}",
+        max_chars=4000,
+        submit_mode="disable",
+    )
+    if prompt:
+        history=st.session_state[history_key]
+        history.append({"role":"user","content":prompt})
+        with st.chat_message("user"):
+            st.markdown(prompt)
+        with st.chat_message("assistant"):
+            error_message=None
+            with st.status("Running local ReAct agent",expanded=False) as status:
+                try:
+                    result=run_react_agent(
+                        prompt,
+                        project_id,
+                        user["name"],
+                        history[:-1],
+                        can_edit=user["role"] in ("Admin","Project Manager","Site Engineer"),
+                    )
+                except (AgentError,AgentToolError,OllamaError,RagError) as ex:
+                    status.update(label="Agent could not complete the request",state="error")
+                    error_message=str(ex)
+                    history.append({"role":"assistant","content":str(ex),"is_error":True})
+                else:
+                    status.update(label="Analysis complete",state="complete")
+                    st.markdown(result.answer)
+                    if result.tools_used:
+                        st.caption("Tools used: "+", ".join(result.tools_used))
+                    for tool_error in result.tool_errors:
+                        st.warning(tool_error)
+                    history.append(
+                        {
+                            "role":"assistant",
+                            "content":result.answer,
+                            "tools_used":result.tools_used,
+                        }
+                    )
+                    st.session_state[proposals_key].extend(result.proposed_updates)
+            if error_message:
+                st.error(error_message)
+
+    pending=st.session_state[proposals_key]
+    if pending and user["role"] in ("Admin","Project Manager","Site Engineer"):
+        st.subheader("Site updates awaiting your approval")
+        for proposal in pending:
             with st.container(border=True):
-                c=st.columns([3,1,1,2])
-                c[0].markdown(f"**{r.task_name}**  \n{r.location} · {r.assigned_to}")
-                c[1].metric("Actual",f"{r.actual_pct:.1f}%")
-                c[2].metric("Variance",f"{r.variance:+.1f} pp")
-                c[3].markdown(f"**{status_color(r.status)} {r.status}**  \n{forecast}")
-        st.caption("Risk logic compares actual quantity completion with a linear time-phased plan. Forecast uses recent recorded production rate when enough dated updates exist.")
+                st.markdown(
+                    f"**{proposal['task_name']}** · {proposal['work_date']} · "
+                    f"{proposal['quantity_completed']:g} units · reported by {proposal['reported_by']}"
+                )
+                if proposal["notes"]:
+                    st.write(proposal["notes"])
+                with st.form(f"apply_agent_update_{proposal['id']}"):
+                    reviewed=st.checkbox("I have verified the activity, date, and quantity.")
+                    submitted=st.form_submit_button("Apply site update",type="primary")
+                    if submitted:
+                        if not reviewed:
+                            st.error("Review and confirm the proposed values before applying them.")
+                        else:
+                            try:
+                                apply_site_update(proposal,project_id,user["name"])
+                            except AgentToolError as ex:
+                                st.error(f"Update was not applied: {ex}")
+                            else:
+                                st.session_state[proposals_key]=[
+                                    item for item in pending if item["id"]!=proposal["id"]
+                                ]
+                                st.session_state["ai_action_notice"]="The approved site update was saved."
+                                refresh()
 
 elif page == "Reports & Exports":
     st.write("Generate a PDF snapshot and export project schedule, site updates and performance data.")
     if not progress.empty:
-        report=progress[["id","task_name","work_package","location","start_date","end_date","planned_quantity","unit","actual_qty","planned_pct","actual_pct","variance","status"]]
+        report=progress[["id","task_name","work_package","location","start_date","end_date","planned_quantity","unit","actual_qty","planned_pct","actual_pct","variance"]]
         csv=report.to_csv(index=False).encode()
         st.download_button("⬇ Download progress CSV",csv,"infratrack_progress.csv","text/csv",type="primary")
         if not updates.empty:
@@ -285,7 +395,7 @@ elif page == "Reports & Exports":
                 missing=required-set(incoming.columns)
                 if missing: st.error("Missing: "+", ".join(sorted(missing)))
                 else:
-                    st.dataframe(incoming.head(),use_container_width=True)
+                    st.dataframe(incoming.head(),width="stretch",alt="Preview of schedule rows to import")
                     if st.button("Import schedule rows"):
                         for _,r in incoming.iterrows():
                             execute("""INSERT INTO tasks(project_id,task_name,work_package,location,start_date,end_date,planned_quantity,unit,weight,assigned_to)
@@ -297,7 +407,7 @@ elif page == "Reports & Exports":
 elif page == "Administration":
     st.write("Demo accounts are seeded locally. Change passwords before any real deployment.")
     users=query_df("SELECT username,full_name,role FROM users ORDER BY username")
-    st.dataframe(users,use_container_width=True,hide_index=True)
+    st.dataframe(users,width="stretch",hide_index=True,alt="Registered demo user accounts")
     if user["role"]=="Admin":
         st.subheader("Create project")
         with st.form("newproject"):
